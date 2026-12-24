@@ -18,10 +18,11 @@ views:
         # adguard_queries: sensor.adguard_home_dns_queries
         # adguard_blocked: sensor.adguard_home_dns_queries_blocked
         # adguard_pause_script: script.adguard_pause
-        cameras:                          # up to 3
+        cameras:                          # 3 on the page, more in full screen
           - entity: camera.front_door
             name: Front door
             person: binary_sensor.front_door_person   # red ring + "Person" badge while on
+            # doorbell: event.front_door_ring         # pop up when the button is pressed
             alert: true                               # also pop up this camera when a person is seen
             actions:                                  # buttons under the full-screen view (press Down)
               - entity: light.porch

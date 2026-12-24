@@ -22,8 +22,8 @@ const states = Object.fromEntries([
   S("camera.backyard", "idle", { entity_picture: cam("Backyard", "#4a3f35", "#2a211a") }),
   S("binary_sensor.front_door_person", "on"),
   S("binary_sensor.driveway_person", "off"),
-  S("light.porch", "on", { brightness: 200 }),
-  S("light.living_room", "on", { brightness: 140, rgb_color: [255, 170, 90] }),
+  S("light.porch", "on", { brightness: 200, supported_color_modes: ["brightness"] }),
+  S("light.living_room", "on", { brightness: 140, rgb_color: [255, 170, 90], supported_color_modes: ["hs"] }),
   S("light.kitchen", "off"), S("light.bedroom_lamp", "off"),
   S("cover.garage_door", "closed"),
   S("climate.heater", "heat", { current_temperature: 19, temperature: 21 }),
@@ -31,7 +31,8 @@ const states = Object.fromEntries([
   S("fan.bedroom", "off"),
 ]);
 const days = ["sunny", "rainy", "cloudy", "partlycloudy", "sunny"];
-const hass = { states, hassUrl: (p) => p, callService: async () => {},
+const calls = (window.calls = []);
+const hass = { states, hassUrl: (p) => p, callService: async (...call) => { calls.push(call); },
   connection: { sendMessagePromise: async () => ({ response: { "weather.forecast_home": { forecast: days.map((c, i) => ({
     datetime: new Date(Date.now() + (i + 1) * 864e5).toISOString(), condition: c, temperature: 17 + i, templow: 9 + i, precipitation_probability: c === "rainy" ? 80 : 10 })) } } }) } };
 const card = document.createElement("tv-home-card");
@@ -55,6 +56,12 @@ card.setConfig({
 });
 document.body.appendChild(card);
 card.hass = hass;
+// for the tests: change some entities the way Home Assistant does (new objects)
+window.change = (id, state, attributes) => {
+  hass.states = { ...hass.states, [id]: { entity_id: id, state, attributes: attributes || (hass.states[id] || {}).attributes || {} } };
+  card.hass = hass;
+};
+window.card = card; window.hass = hass;
 const mode = new URLSearchParams(location.search).get("mode");
 if (mode) setTimeout(() => card._setMode(mode), 50);
 </script></body></html>
