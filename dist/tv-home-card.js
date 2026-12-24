@@ -4,7 +4,7 @@
  * navigation (arrows / OK / Back), live cameras with full-screen view, room rows, lights grid,
  * front-door person alert. Works with touch/mouse too. Config comes from the card YAML.
  */
-const TVH_VERSION = "1.1.0";
+const TVH_VERSION = "1.2.0";
 
 const css = `
 :host{display:block;height:100%;--u:min(calc(100vw/1920),calc(100vh/1080));
@@ -63,7 +63,8 @@ const css = `
 .cam.alert{border-color:rgb(var(--red));box-shadow:0 0 0 calc(var(--u)*4) rgb(var(--red))}
 .cam.alert .badge{display:block}
 .cam .off[hidden]{display:none}
-.cam .off{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:calc(var(--u)*30);color:var(--dim)}
+.full .off[hidden]{display:none}
+.full .off,.cam .off{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:calc(var(--u)*30);color:var(--dim)}
 .wxcard{border-radius:var(--r);padding:calc(var(--u)*34);background:var(--card);border:1px solid var(--line);display:flex;flex-direction:column}
 .wxnow{display:flex;align-items:center;gap:calc(var(--u)*26)}
 .wxnow ha-icon{--mdc-icon-size:calc(var(--u)*104);color:rgb(var(--amber))}
@@ -127,6 +128,9 @@ const css = `
 .toast img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#000}
 .toast .tt{padding:calc(var(--u)*18) calc(var(--u)*24);font-size:calc(var(--u)*30);font-weight:600;display:flex;align-items:center;gap:calc(var(--u)*12)}
 .toast .tt span{margin-left:auto;font-size:calc(var(--u)*22);color:var(--dim);font-weight:400}
+.note{position:absolute;z-index:45;left:50%;bottom:calc(var(--u)*50);transform:translate(-50%,calc(var(--u)*200));max-width:80%;padding:calc(var(--u)*20) calc(var(--u)*36);
+  border-radius:calc(var(--u)*60);background:var(--card);border:1px solid var(--line);font-size:calc(var(--u)*28);font-weight:600;opacity:0;transition:transform .3s,opacity .3s;pointer-events:none}
+.note.show{transform:translate(-50%,0);opacity:1}.note.bad{border-color:rgb(var(--red))}
 .ver{position:absolute;right:calc(var(--u)*20);bottom:calc(var(--u)*10);font-size:calc(var(--u)*16);color:var(--dim);opacity:.4;z-index:2}
 @media (orientation:portrait){
   .layout{grid-template-columns:1fr;grid-template-rows:auto 1fr;padding:calc(var(--u)*40)}
@@ -148,6 +152,7 @@ const DEFAULTS = {
   adguard_pause_script: "",  // optional: script run (after a confirm) when the ad-blocking chip is pressed
   idle_back_seconds: 120,
   alert_seconds: 30,
+  alert_quiet_seconds: 60,   // a person sensor must be off this long before it alerts again
   cameras: [],
   rooms: [],
   lights: [],
@@ -163,18 +168,63 @@ const WX_ICON = {
 };
 const WX_TEXT = { "clear-night": "Clear", partlycloudy: "Partly cloudy", "lightning-rainy": "Stormy", "snowy-rainy": "Sleet", "windy-variant": "Windy" };
 const DOMAIN_ICON = { light: "mdi:lightbulb", fan: "mdi:fan", switch: "mdi:toggle-switch", cover: "mdi:garage", climate: "mdi:radiator",
-  media_player: "mdi:television", sensor: "mdi:information-outline", binary_sensor: "mdi:checkbox-blank-circle-outline", script: "mdi:play", scene: "mdi:palette" };
+  media_player: "mdi:television", sensor: "mdi:information-outline", binary_sensor: "mdi:checkbox-blank-circle-outline", script: "mdi:play", scene: "mdi:palette",
+  input_boolean: "mdi:toggle-switch", button: "mdi:gesture-tap-button", input_button: "mdi:gesture-tap-button", lock: "mdi:lock" };
+const RETRY_MS = 5000, HOLD_MS = 600;      // a broken camera picture; how long OK is held for the dialog
+const ON_STATES = ["on", "open", "opening", "running", "home", "playing", "active", "connected"];
 const TOGGLE = ["light", "fan", "switch", "media_player", "input_boolean"];
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 
+const pretty = (entity) => cap(entity.split(".")[1].replace(/_/g, " "));
+
+/** The card's YAML, checked and completed. Mistakes throw a message that HA shows in place of the card. */
+function readConfig(config) {
+  const c = Object.assign({}, DEFAULTS, config || {});
+  const list = (v, where) => {
+    if (v == null || v === "") return [];
+    if (!Array.isArray(v)) throw new Error(`${where} must be a list (lines that start with "-")`);
+    return v;
+  };
+  const entity = (d, where, domain) => {
+    const e = typeof d === "string" ? { entity: d } : Object.assign({}, d);
+    if (typeof e.entity !== "string" || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(e.entity)) throw new Error(`${where}: entity is missing or isn't like "light.kitchen"`);
+    if (domain && !e.entity.startsWith(domain + ".")) throw new Error(`${where}: ${e.entity} isn't a ${domain}`);
+    if (!e.name) { e.name = pretty(e.entity); e.autoName = true; }
+    e.name = String(e.name);
+    return e;
+  };
+  c.cameras = list(c.cameras, "cameras").map((k, i) => {
+    const where = `cameras, number ${i + 1}`, cam = entity(k, where, "camera");
+    cam.actions = list(cam.actions, `${where}, actions`).map((d, j) => entity(d, `${where}, action ${j + 1}`));
+    return cam;
+  });
+  c.rooms = list(c.rooms, "rooms").map((rm, i) => {
+    const where = `rooms, number ${i + 1}`;
+    return Object.assign({ name: "Room" }, rm, { devices: list(rm && rm.devices, `${where}, devices`).map((d, j) => entity(d, `${where}, device ${j + 1}`)) });
+  });
+  c.lights = list(c.lights, "lights").map((d, i) => entity(d, `lights, number ${i + 1}`));
+  c.lights_exclude = list(c.lights_exclude, "lights_exclude");
+  return c;
+}
+
 class TvHomeCard extends HTMLElement {
   setConfig(config) {
-    this._cfg = Object.assign({}, DEFAULTS, config || {});
+    this._cfg = readConfig(config);
+    this._lights = null;
     this._mode = "cameras";
     this._built = false;
     if (this.shadowRoot) this._build();
+  }
+  /** What "Add card" starts with: what this Home Assistant already has. */
+  static getStubConfig(hass) {
+    const ids = Object.keys((hass && hass.states) || {}), of = (d) => ids.filter((k) => k.startsWith(d + "."));
+    return {
+      weather: of("weather")[0] || DEFAULTS.weather,
+      cameras: of("camera").slice(0, 3).map((entity) => ({ entity })),
+      rooms: [{ name: "Home", icon: "mdi:home", color: "teal", devices: ["light", "climate", "cover", "media_player"].flatMap((d) => of(d).slice(0, 4)).map((entity) => ({ entity })) }],
+    };
   }
   getCardSize() { return 12; }
   getGridOptions() { return { columns: "full", rows: "auto" }; }
@@ -184,6 +234,10 @@ class TvHomeCard extends HTMLElement {
     if (!this._built && this._cfg) this._build();
     this._key = (e) => this._onKey(e);
     window.addEventListener("keydown", this._key, true);
+    this._keyUp = (e) => this._onKeyUp(e);
+    window.addEventListener("keyup", this._keyUp, true);
+    this._vis = () => { if (this._built) this._cams(); };
+    document.addEventListener("visibilitychange", this._vis);
     this._pop = (e) => this._onPop(e);
     window.addEventListener("popstate", this._pop);
     this._tick = setInterval(() => this._clock(), 1000 * 15);
@@ -198,9 +252,11 @@ class TvHomeCard extends HTMLElement {
   }
   disconnectedCallback() {
     window.removeEventListener("keydown", this._key, true);
+    window.removeEventListener("keyup", this._keyUp, true);
+    document.removeEventListener("visibilitychange", this._vis);
     window.removeEventListener("popstate", this._pop);
     if (this._ro) this._ro.disconnect();
-    clearInterval(this._tick); clearInterval(this._wxTimer); clearTimeout(this._idle); clearTimeout(this._toastT);
+    clearInterval(this._tick); clearInterval(this._wxTimer); clearTimeout(this._idle); clearTimeout(this._toastT); clearTimeout(this._holdT); clearTimeout(this._noteT); clearTimeout(this._fcT); this._hold = null;
   }
 
   set hass(hass) {
@@ -208,12 +264,15 @@ class TvHomeCard extends HTMLElement {
     this._hass = hass;
     if (!this._built) return;
     if (first) { this._loadForecast(); this._clock(); }
-    this._update();
+    if (this._changed() || first) this._update();
   }
 
   /* ------------------------------------------------------------------ build */
   _build() {
     const c = this._cfg, r = this.shadowRoot;
+    // a changed config starts afresh: nothing open, and no picture counts as loaded
+    this._modal = null; this._fullIdx = null; this._alertCam = null; this._toastOn = false; this._cur = null;
+    this._srcs = {}; this._failed = {}; this._seen = []; this._alerts = [];
     const cams = c.cameras.slice(0, 3);
     const camHtml = cams.map((k, i) => `
       <div class="cam" data-f data-act="cam" data-i="${i}" id="cam${i}">
@@ -260,22 +319,41 @@ class TvHomeCard extends HTMLElement {
         </div>
       </div>
       <div class="full" id="full"><img id="fimg" alt=""><div class="fhint">◀ ▶ switch camera · ▼ controls · Back to close</div>
+        <div class="off" hidden></div>
         <div class="fbar"><div class="ftitle" id="ftitle"></div><div id="facts" style="display:flex;gap:calc(var(--u)*18)"></div></div></div>
       <div class="toast" id="toast"><img id="timg" alt=""><div class="tt"><i class="live"></i><span id="ttxt" style="margin:0;color:#fff;font-size:inherit;font-weight:700"></span><span>OK = full screen</span></div></div>
       <div class="modal" id="modal"><div class="box" id="mbox"></div></div>
+      <div class="note" id="note"></div>
       <div class="ver">TV Home ${TVH_VERSION}</div>
     </div>`;
     r.querySelector(".root").addEventListener("click", (e) => {
       const el = e.target.closest("[data-f]");
       if (el) { this._focus(el); this._activate(el); }
       else if (e.target.closest("#toast")) this._openFull(this._alertCam ?? 0);
+      else if (e.target.id === "modal") this._closeModal();
+      else if (e.target.closest("#full")) this._closeFull();
+    });
+    // touch or mouse: hold a tile (or right-click it) for its dialog, as holding OK does
+    r.querySelector(".root").addEventListener("contextmenu", (e) => {
+      const el = e.target.closest(".tile[data-e]"), d = el && this._dev(el.dataset.id);
+      if (d && this._adjustable(d)) { e.preventDefault(); this._focus(el); this._adjustModal(d); }
+    });
+    r.querySelectorAll("img").forEach((img) => {
+      img.onload = () => { if (img.hasAttribute("src")) this._offline(img, ""); };
+      img.onerror = () => {
+        if (!img.hasAttribute("src")) return;
+        this._failed[img.dataset.k] = Date.now();
+        this._srcs[img.dataset.k] = null; img.removeAttribute("src"); this._offline(img, "No picture");
+        setTimeout(() => { if (this.isConnected && this._built) this._cams(); }, RETRY_MS + 50);
+      };
     });
     this._built = true;
     this._setMode("cameras", true);
     if (this._hass) { this._loadForecast(); this._clock(); this._update(); }
   }
 
-  _lightList() {
+  _lightList() { return this._lights || (this._lights = this._findLights()); }
+  _findLights() {
     const c = this._cfg;
     if (c.lights && c.lights.length) return c.lights;
     const seen = new Set(); const out = [];
@@ -305,6 +383,19 @@ class TvHomeCard extends HTMLElement {
   _st(e) { return this._hass && e ? this._hass.states[e] : undefined; }
   _url(p) { return this._hass && this._hass.hassUrl ? this._hass.hassUrl(p) : p; }
 
+  /** Home Assistant sends every change of every entity in the house. Redraw only for what is on this card. */
+  _changed() {
+    const c = this._cfg, s = this._hass.states;
+    const ids = [c.weather, c.bins, c.server, c.adguard_queries, c.adguard_blocked,
+      ...c.cameras.flatMap((k) => [k.entity, k.person, k.doorbell, ...k.actions.map((d) => d.entity)]),
+      ...c.rooms.flatMap((rm) => rm.devices.map((d) => d.entity)), ...c.lights.map((d) => d.entity),
+      ...Object.keys(s).filter((k) => k.startsWith("light."))];
+    const now = ids.map((id) => (id ? s[id] : undefined));
+    const same = now.length === this._seen.length && now.every((x, i) => x === this._seen[i]);
+    this._seen = now;
+    return !same;
+  }
+
   _update() {
     const r = this.shadowRoot, h = this._hass, c = this._cfg;
     if (!h || !r) return;
@@ -314,7 +405,7 @@ class TvHomeCard extends HTMLElement {
       const icon = WX_ICON[w.state] || "mdi:weather-partly-cloudy";
       const txt = WX_TEXT[w.state] || cap(String(w.state).replace(/-/g, " "));
       const unit = w.attributes.temperature_unit || "°C";
-      const t = Math.round(w.attributes.temperature);
+      const t = w.attributes.temperature != null ? Math.round(w.attributes.temperature) : "–";
       this._html("wx", `<ha-icon icon="${icon}"></ha-icon><div><b>${t}°</b> <span>${esc(txt)}</span></div>`);
       const fc = (this._fc || []).slice(0, 5).map((f) => {
         const d = new Date(f.datetime);
@@ -325,15 +416,17 @@ class TvHomeCard extends HTMLElement {
       const hum = w.attributes.humidity != null ? ` · ${Math.round(w.attributes.humidity)}% humidity` : "";
       const wind = w.attributes.wind_speed != null ? ` · wind ${Math.round(w.attributes.wind_speed)} ${esc(w.attributes.wind_speed_unit || "")}` : "";
       this._html("wxcard", `<div class="wxnow"><ha-icon icon="${icon}"></ha-icon><div><div class="big">${t}${esc(unit)}</div><div class="cond">${esc(txt)}${hum}${wind}</div></div></div><div class="fc">${fc}</div>`);
-      this._sky(w.state);
+    } else {
+      this._html("wx", "");
+      this._html("wxcard", `<div class="wxnow"><div class="cond">No weather: ${esc(c.weather)} wasn't found</div></div>`);
     }
     // chips
     const lightsOn = Object.keys(h.states).filter((k) => k.startsWith("light.") && h.states[k].state === "on" && !c.lights_exclude.includes(k));
     this._text("c_lights", lightsOn.length === 1 ? "1 light on" : `${lightsOn.length} lights on`);
-    const camsUp = this._cfg.cameras.slice(0, 3).filter((k) => { const x = this._st(k.entity); return x && x.state !== "unavailable"; }).length;
+    const camsUp = c.cameras.filter((k) => { const x = this._st(k.entity); return x && x.state !== "unavailable"; }).length;
     this._text("ns_cameras", `${camsUp} live`);
     this._text("ns_lights", lightsOn.length ? `${lightsOn.length} on` : "All off");
-    this._text("ns_rooms", `${this._cfg.rooms.length} rooms`);
+    this._text("ns_rooms", c.rooms.length === 1 ? "1 room" : `${c.rooms.length} rooms`);
     this._text("alloff_s", lightsOn.length ? `${lightsOn.length} on now` : "Everything's off");
     const b = this._st(c.bins);
     if (b) {
@@ -353,16 +446,10 @@ class TvHomeCard extends HTMLElement {
     const q = parseInt((this._st(c.adguard_queries) || {}).state, 10), bl = parseInt((this._st(c.adguard_blocked) || {}).state, 10);
     this._text("c_ads", q > 0 && !isNaN(bl) ? `Ads blocked ${Math.round((100 * bl) / q)}%` : "Ad blocking");
     // cameras
-    c.cameras.slice(0, 3).forEach((k, i) => this._camImg(r.querySelector(`#cam${i} img`), k.entity, `cam${i}`));
-    let alertIdx = null;
-    c.cameras.slice(0, 3).forEach((k, i) => {
-      const on = k.person && (this._st(k.person) || {}).state === "on";
-      r.getElementById(`cam${i}`).classList.toggle("alert", !!on);
-      if (on && k.alert && alertIdx === null) alertIdx = i;
-    });
-    this._alertCheck(alertIdx);
-    if (this._fullIdx != null) { this._camImg(r.getElementById("fimg"), c.cameras[this._fullIdx].entity, "full"); this._renderFullActs(); }
-    if (this._alertCam != null) this._camImg(r.getElementById("timg"), c.cameras[this._alertCam].entity, "toast");
+    c.cameras.slice(0, 3).forEach((k, i) => r.getElementById(`cam${i}`).classList.toggle("alert", (this._st(k.person) || {}).state === "on"));
+    this._alertCheck();
+    this._cams();
+    if (this._fullIdx != null) this._renderFullActs();
     // tiles
     r.querySelectorAll(".tile[data-e]").forEach((el) => this._paintTile(el));
     // room summaries
@@ -370,24 +457,37 @@ class TvHomeCard extends HTMLElement {
       const n = rm.devices.filter((d) => (this._st(d.entity) || {}).state === "on" && /^(light|fan|switch)\./.test(d.entity)).length;
       this._text(`rs${ri}`, n ? `· ${n} on` : "");
     });
-    if (this._modal && this._modal.kind === "climate") this._renderModal();
+    if (this._modal && this._modal.kind !== "confirm") this._renderModal();
   }
 
+  /** Every live picture is a video stream, so only the ones on the screen run. */
+  _cams() {
+    const r = this.shadowRoot, c = this._cfg, on = !document.hidden;
+    c.cameras.slice(0, 3).forEach((k, i) => this._camImg(r.querySelector(`#cam${i} img`), on && this._mode === "cameras" && k.entity, `cam${i}`));
+    this._camImg(r.getElementById("fimg"), on && this._fullIdx != null && c.cameras[this._fullIdx].entity, "full");
+    this._camImg(r.getElementById("timg"), on && this._alertCam != null && c.cameras[this._alertCam].entity, "toast");
+  }
+  _offline(img, text) { const off = img.parentElement.querySelector(".off"); if (off) { off.hidden = !text; off.textContent = text; } }
   _camImg(img, entity, key) {
-    if (!img) return;
-    const st = this._st(entity);
-    const off = img.parentElement.querySelector(".off");
-    if (!st || st.state === "unavailable") { img.removeAttribute("src"); if (off) off.hidden = false; this["_src_" + key] = null; return; }
-    if (off) off.hidden = true;
-    const pic = st.attributes.entity_picture || "";
+    if (!img || !this._hass) return;
+    img.dataset.k = key;
+    const st = entity ? this._st(entity) : null, pic = (st && st.state !== "unavailable" && st.attributes.entity_picture) || "";
+    if (!pic) {
+      if (img.hasAttribute("src")) img.removeAttribute("src");
+      this._srcs[key] = null;
+      if (entity) this._offline(img, st ? "Camera offline" : "Camera not found");
+      return;
+    }
     const src = this._url(pic.replace("/api/camera_proxy/", "/api/camera_proxy_stream/"));
-    if (this["_src_" + key] !== src) { this["_src_" + key] = src; img.src = src; }
+    if (this._srcs[key] === src || Date.now() - (this._failed[key] || 0) < RETRY_MS) return;
+    this._srcs[key] = src; img.src = src;
   }
 
   _paintTile(el) {
     const d = this._dev(el.dataset.id); if (!d) return;
     const st = this._st(d.entity), s = el.querySelector(".s"), dom = d.entity.split(".")[0];
     el.classList.toggle("na", !st || st.state === "unavailable");
+    if (d.autoName && st && st.attributes.friendly_name) el.querySelector(".n").textContent = st.attributes.friendly_name;
     if (!st) { s.textContent = "Not found"; el.classList.remove("on"); return; }
     const a = st.attributes; let on = false, txt = cap(st.state), col = "var(--amber)";
     if (dom === "light") {
@@ -399,18 +499,24 @@ class TvHomeCard extends HTMLElement {
     else if (dom === "climate") {
       on = st.state !== "off"; col = "var(--red)";
       const cur = a.current_temperature != null ? `${a.current_temperature}° now` : ""; const tgt = a.temperature != null ? ` · set ${a.temperature}°` : "";
-      txt = on ? `${cur}${tgt}` : `Off${cur ? " · " + cur : ""}`;
+      txt = on ? `${cur}${tgt}` || cap(st.state) : `Off${cur ? " · " + cur : ""}`;
     } else if (dom === "media_player") {
       on = !["off", "standby", "unavailable", "unknown"].includes(st.state); col = "var(--purple)";
       txt = on ? (a.media_title ? a.media_title : a.app_name ? a.app_name : cap(st.state)) : "Off";
     } else if (dom === "sensor" || dom === "binary_sensor") {
-      txt = cap(String(st.state).replace(/_/g, " ")); on = /run|on|open/i.test(st.state) && !/off/i.test(st.state); col = "var(--green)";
+      txt = this._stateText(st); on = ON_STATES.includes(String(st.state).toLowerCase()); col = "var(--green)";
     }
     if (st.state === "unavailable") txt = "Unavailable";
     if (d.room && el.dataset.id.startsWith("l")) txt = `${d.room} · ${txt}`;
     el.classList.toggle("on", on); el.style.setProperty("--c", col); s.textContent = txt;
   }
 
+  /** A sensor's value the way HA writes it: with its unit, "Open" for a door, in the user's language. */
+  _stateText(st) {
+    try { if (this._hass.formatEntityState) return cap(this._hass.formatEntityState(st)); } catch (e) {}
+    const unit = st.attributes.unit_of_measurement;
+    return cap(String(st.state).replace(/_/g, " ")) + (unit && !["unknown", "unavailable"].includes(st.state) ? ` ${unit}` : "");
+  }
   _text(id, t) { const e = this.shadowRoot.getElementById(id); if (e && e.textContent !== t) e.textContent = t; }
   _html(id, h) { const e = this.shadowRoot.getElementById(id); if (e && e._h !== h) { e._h = h; e.innerHTML = h; } }
 
@@ -422,10 +528,7 @@ class TvHomeCard extends HTMLElement {
     const part = H < 12 ? "morning" : H < 17 ? "afternoon" : "evening";
     this._text("greet", `Good ${part}${this._cfg.greeting_name ? ", " + this._cfg.greeting_name : ""}`);
     this._text("date", now.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }));
-    const w = this._st(this._cfg.weather); this._sky(w ? w.state : "");
   }
-
-  _sky() {}
 
   async _loadForecast() {
     const h = this._hass; if (!h || !h.connection) return;
@@ -435,7 +538,10 @@ class TvHomeCard extends HTMLElement {
       const resp = res && res.response ? res.response : res;
       this._fc = ((resp || {})[this._cfg.weather] || {}).forecast || [];
       this._update();
-    } catch (e) { console.warn("tv-home: forecast", e); }
+    } catch (e) {
+      console.warn("tv-home: forecast", e);        // e.g. Home Assistant is still starting
+      clearTimeout(this._fcT); this._fcT = setTimeout(() => this._loadForecast(), 60 * 1000);
+    }
   }
 
   /* -------------------------------------------------------------- navigation */
@@ -521,13 +627,16 @@ class TvHomeCard extends HTMLElement {
     if (!this.isConnected || !this._built) return;
     // let HA dialogs (more-info etc.) keep the keyboard
     if (this._haDialogOpen()) return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
     const k = e.key;
     const map = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" };
     const back = ["Escape", "Backspace", "GoBack", "BrowserBack"].includes(k) || e.keyCode === 4;
     const ok = ["Enter", "NumpadEnter", "Select", " "].includes(k) || e.keyCode === 23 || e.keyCode === 66;
     if (!map[k] && !back && !ok) return;
-    const t = e.composedPath && e.composedPath()[0];
-    if (t && /INPUT|TEXTAREA/.test(t.tagName || "")) return;
+    // somebody is typing, or in one of HA's own dialogs or menus (such as this card's editor)
+    const path = e.composedPath ? e.composedPath() : [];
+    if (path[0] && (/^(INPUT|TEXTAREA|SELECT)$/.test(path[0].tagName || "") || path[0].isContentEditable)) return;
+    if (path.some((x) => /dialog|menu|code-editor/.test(x.localName || "") || (x.getAttribute && x.getAttribute("role") === "dialog"))) return;
     e.preventDefault(); e.stopPropagation();
     this._poke();
     if (map[k]) {
@@ -544,10 +653,23 @@ class TvHomeCard extends HTMLElement {
       return this._move(map[k]);
     }
     if (ok) {
-      if (this._toastOn && !this._modal && this._fullIdx == null) return this._openFull(this._alertCam);
-      return this._cur && this._activate(this._cur);
+      if (e.repeat) return;                       // held: once is enough
+      if (this._toastOn && !this._modal) return this._openFull(this._alertCam);
+      const el = this._cur, d = el && el.dataset.act === "dev" && this._dev(el.dataset.id);
+      if (!d || !this._adjustable(d)) return el && this._activate(el);
+      // short press toggles (when the key comes up), holding opens the dialog
+      clearTimeout(this._holdT);
+      this._hold = { el, key: k };
+      this._holdT = setTimeout(() => { this._hold = null; this._adjustModal(d); }, HOLD_MS);
+      return;
     }
     if (back) this._back();
+  }
+  _onKeyUp(e) {
+    const h = this._hold;
+    if (!h || e.key !== h.key) return;
+    clearTimeout(this._holdT); this._hold = null;
+    if (h.el === this._cur && !this._modal) this._activate(h.el);
   }
   _haDialogOpen() {
     try {
@@ -577,7 +699,12 @@ class TvHomeCard extends HTMLElement {
   _poke() {
     clearTimeout(this._idle);
     const s = this._cfg.idle_back_seconds;
-    if (s > 0) this._idle = setTimeout(() => { if (!this._modal) { if (this._fullIdx != null) this._closeFull(); if (this._mode !== "cameras") this._setMode("cameras"); } }, s * 1000);
+    if (s > 0) this._idle = setTimeout(() => {
+      // also a forgotten question: "Move the garage door?" must not wait there for the next OK
+      if (this._modal) this._closeModal();
+      if (this._fullIdx != null) this._closeFull();
+      if (this._mode !== "cameras") this._setMode("cameras");
+    }, s * 1000);
   }
 
   _setMode(m, init) {
@@ -596,17 +723,29 @@ class TvHomeCard extends HTMLElement {
       const firstIn = r.querySelector(`#p_${m} [data-f]`);
       this._focus(m === "cameras" ? r.getElementById("n_cameras") : firstIn || r.getElementById("n_" + m));
     } else this._focus(r.getElementById("n_cameras"));
+    this._cams();
     this._poke();
   }
 
   /* ---------------------------------------------------------------- actions */
-  _call(domain, service, data) { return this._hass.callService(domain, service, data); }
+  async _call(domain, service, data, done) {
+    try {
+      await this._hass.callService(domain, service, data);
+      if (done) this._note(done);
+    } catch (e) { this._note(`That didn't work: ${(e && e.message) || e}`, true); }
+  }
+  /** A line at the bottom for a few seconds. */
+  _note(text, bad) {
+    const n = this.shadowRoot.getElementById("note");
+    n.textContent = text; n.classList.toggle("bad", !!bad); n.classList.add("show");
+    clearTimeout(this._noteT); this._noteT = setTimeout(() => n.classList.remove("show"), bad ? 6000 : 2500);
+  }
 
   _activate(el) {
     const act = el.dataset.act;
     if (act === "go") return this._setMode(el.dataset.mode);
     if (act === "cam") return this._openFull(+el.dataset.i);
-    if (act === "ads" && this._cfg.adguard_pause_script) return this._confirm("Ad blocking", "Pause ad blocking for 10 minutes (or turn it back on)?", () => this._call("script", "turn_on", { entity_id: this._cfg.adguard_pause_script }));
+    if (act === "ads" && this._cfg.adguard_pause_script) return this._confirm("Ad blocking", "Pause ad blocking for 10 minutes (or turn it back on)?", () => this._call("script", "turn_on", { entity_id: this._cfg.adguard_pause_script }, "Done"));
     if (act === "alloff") return this._confirm("All lights off", "Turn off every light in the house?", () => {
       const ids = Object.keys(this._hass.states).filter((k) => k.startsWith("light.") && this._hass.states[k].state === "on" && !this._cfg.lights_exclude.includes(k));
       if (ids.length) this._call("light", "turn_off", { entity_id: ids });
@@ -616,6 +755,8 @@ class TvHomeCard extends HTMLElement {
     if (act === "mok") { const f = this._modal && this._modal.ok; this._closeModal(); if (f) f(); return; }
     if (act === "mno") return this._closeModal();
     if (act === "tdown" || act === "tup") return this._nudgeTemp(act === "tup" ? 1 : -1);
+    if (act === "ldown" || act === "lup") return this._nudgeLevel(act === "lup" ? 1 : -1);
+    if (act === "lpow") return this._call(this._modal.entity.split(".")[0], "toggle", { entity_id: this._modal.entity });
     if (act === "tpow") { const e = this._modal.entity; const st = this._st(e); return this._call("climate", st && st.state !== "off" ? "turn_off" : "turn_on", { entity_id: e }); }
   }
 
@@ -623,15 +764,29 @@ class TvHomeCard extends HTMLElement {
     if (!d) return;
     const dom = d.entity.split(".")[0], st = this._st(d.entity);
     if (d.action === "info" || dom === "sensor" || dom === "binary_sensor") return this._moreInfo(d.entity);
-    if (dom === "cover") return this._confirm(d.name, d.confirm || `Move the ${d.name.toLowerCase()}?`, () => this._call("cover", "toggle", { entity_id: d.entity }));
+    if (dom === "cover") return this._confirm(d.name, d.confirm || `Move the ${d.name.toLowerCase()}?`, () => {
+      const now = this._st(d.entity);
+      // "toggle" would do the opposite of what was asked
+      if ((now && now.state) !== (st && st.state)) return this._note(`${d.name} moved in the meantime. Look, then press again.`, true);
+      this._call("cover", "toggle", { entity_id: d.entity });
+    });
     if (dom === "climate") return this._climateModal(d);
-    if (dom === "script") return this._call("script", "turn_on", { entity_id: d.entity });
-    if (dom === "scene") return this._call("scene", "turn_on", { entity_id: d.entity });
+    if (["script", "scene", "button", "input_button"].includes(dom)) {
+      const go = () => this._call(dom, /button/.test(dom) ? "press" : "turn_on", { entity_id: d.entity }, `${d.name}: done`);
+      return d.confirm ? this._confirm(d.name, d.confirm, go) : go();
+    }
     if (TOGGLE.includes(dom) || dom === "input_boolean") {
       const go = () => this._call(dom === "input_boolean" ? "input_boolean" : dom, "toggle", { entity_id: d.entity });
       return d.confirm ? this._confirm(d.name, d.confirm, go) : go();
     }
     this._moreInfo(d.entity);
+  }
+  /** Lights that dim and fans with a speed. */
+  _adjustable(d) {
+    const st = this._st(d.entity), a = (st && st.attributes) || {};
+    if (!st || st.state === "unavailable") return false;
+    if (d.entity.startsWith("light.")) return (a.supported_color_modes || []).some((m) => m !== "onoff") || a.brightness != null;
+    return d.entity.startsWith("fan.") && a.percentage !== undefined;
   }
   _moreInfo(entityId) {
     this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
@@ -640,17 +795,24 @@ class TvHomeCard extends HTMLElement {
   /* ------------------------------------------------------------- full screen */
   _openFull(i) {
     if (i == null) return;
-    this._hideToast(true);
+    this._hideToast();
     const wasOpen = this._fullIdx != null;
     this._fullIdx = i;
     const r = this.shadowRoot; r.getElementById("full").classList.add("show");
-    this._camImg(r.getElementById("fimg"), this._cfg.cameras[i].entity, "full");
-    r.getElementById("ftitle").innerHTML = `<i class="live"></i>${esc(this._cfg.cameras[i].name)}`;
-    this._renderFullActs(true);
-    r.querySelector(".fhint").textContent = this._factList().length ? "◀ ▶ switch camera · ▼ controls · Back to close" : "◀ ▶ switch camera · Back to close";
+    this._showFull();
     if (!wasOpen) this._push();
+  }
+  _showFull() {
+    const r = this.shadowRoot, name = this._cfg.cameras[this._fullIdx].name, hints = [];
+    this._failed.full = 0; this._srcs.full = null; r.getElementById("fimg").removeAttribute("src"); this._offline(r.getElementById("fimg"), "");
+    this._cams();
+    r.getElementById("ftitle").innerHTML = `<i class="live"></i>${esc(name)}`;
+    if (this._cfg.cameras.length > 1) hints.push("◀ ▶ switch camera");
+    if (this._factList().length) hints.push("▼ controls");
+    r.querySelector(".fhint").textContent = [...hints, "Back to close"].join(" · ");
     if (this._cur) this._cur.classList.remove("f");
     this._cur = null;
+    this._renderFullActs(true);
   }
   _factList() { const k = this._cfg.cameras[this._fullIdx]; return (k && k.actions) || []; }
   _renderFullActs(force) {
@@ -658,7 +820,7 @@ class TvHomeCard extends HTMLElement {
     const acts = this._factList();
     const h = acts.map((d, i) => {
       const st = this._st(d.entity); const on = st && ["on", "open", "opening"].includes(st.state);
-      const sfx = d.entity.startsWith("cover.") && st ? ` · ${cap(st.state)}` : on ? " · On" : st ? " · Off" : "";
+      const sfx = d.entity.startsWith("cover.") && st ? ` · ${cap(st.state)}` : /^(script|scene|button|input_button)\./.test(d.entity) ? "" : on ? " · On" : st ? " · Off" : "";
       return `<div class="btn${on ? " on" : ""}" data-f data-act="fact" data-i="${i}"><ha-icon icon="${esc(d.icon || DOMAIN_ICON[d.entity.split(".")[0]])}"></ha-icon>${esc(d.name)}${esc(sfx)}</div>`;
     }).join("");
     if (force || box._h !== h) {
@@ -668,40 +830,50 @@ class TvHomeCard extends HTMLElement {
     }
   }
   _cycleFull(step) {
-    const n = Math.min(3, this._cfg.cameras.length);
-    const i = (this._fullIdx + step + n) % n, r = this.shadowRoot;
-    this._fullIdx = i;
-    this._camImg(r.getElementById("fimg"), this._cfg.cameras[i].entity, "full");
-    r.getElementById("ftitle").innerHTML = `<i class="live"></i>${esc(this._cfg.cameras[i].name)}`;
-    this._renderFullActs(true);
-    r.querySelector(".fhint").textContent = this._factList().length ? "◀ ▶ switch camera · ▼ controls · Back to close" : "◀ ▶ switch camera · Back to close";
-    if (this._cur) this._cur.classList.remove("f"); this._cur = null;
+    const n = this._cfg.cameras.length;
+    this._fullIdx = (this._fullIdx + step + n) % n;
+    this._showFull();
   }
   _closeFull() {
     const r = this.shadowRoot, i = this._fullIdx;
-    this._fullIdx = null; this._src_full = null;
-    r.getElementById("full").classList.remove("show"); r.getElementById("fimg").removeAttribute("src");
+    this._fullIdx = null;
+    r.getElementById("full").classList.remove("show");
+    this._cams();
     this._unpush();
     this._focus(r.getElementById("cam" + i) && this._mode === "cameras" ? r.getElementById("cam" + i) : r.getElementById("n_" + this._mode));
   }
 
   /* ----------------------------------------------------------------- alerts */
-  _alertCheck(idx) {
-    if (idx != null && this._lastAlert !== idx && this._fullIdx == null) {
-      this._alertCam = idx; this._toastOn = true;
-      const r = this.shadowRoot;
-      r.getElementById("ttxt").textContent = `Someone at the ${this._cfg.cameras[idx].name.toLowerCase()}`;
-      this._camImg(r.getElementById("timg"), this._cfg.cameras[idx].entity, "toast");
-      r.getElementById("toast").classList.add("show");
-      clearTimeout(this._toastT);
-      this._toastT = setTimeout(() => this._hideToast(), (this._cfg.alert_seconds || 30) * 1000);
-    }
-    this._lastAlert = idx;
+  _alertCheck() {
+    const now = Date.now(), quiet = this._cfg.alert_quiet_seconds * 1000;
+    this._cfg.cameras.forEach((k, i) => {
+      const a = this._alerts[i] || (this._alerts[i] = { on: false, offAt: -Infinity });
+      const person = (this._st(k.person) || {}).state, ring = (this._st(k.doorbell) || {}).state;
+      if (person === "on") {
+        // sensors go on and off while somebody stands there: that is one visit
+        if (k.alert && !a.on && now - a.offAt >= quiet) this._alert(i, `Someone at the ${k.name.toLowerCase()}`);
+        a.on = true;
+      } else if (person === "off" && a.on) { a.on = false; a.offAt = now; }
+      if (ring && ring !== "unavailable") {
+        // an event entity's state is the time of the last press; an old one can turn up after a restart
+        if (a.ring && ring !== a.ring && Math.abs(now - Date.parse(ring)) < 2 * 60 * 1000) this._alert(i, `Doorbell: ${k.name.toLowerCase()}`);
+        a.ring = ring;
+      }
+    });
   }
-  _hideToast(keepCam) {
+  _alert(idx, text) {
+    if (this._fullIdx === idx) return;              // already looking at it
+    this._alertCam = idx; this._toastOn = true;
+    const r = this.shadowRoot;
+    r.getElementById("ttxt").textContent = text;
+    r.getElementById("toast").classList.add("show");
+    clearTimeout(this._toastT);
+    this._toastT = setTimeout(() => this._hideToast(), (this._cfg.alert_seconds || 30) * 1000);
+  }
+  _hideToast() {
     this._toastOn = false; clearTimeout(this._toastT);
-    const r = this.shadowRoot; r.getElementById("toast").classList.remove("show");
-    if (!keepCam) setTimeout(() => { if (!this._toastOn) { r.getElementById("timg").removeAttribute("src"); this._src_toast = null; } }, 600);
+    this.shadowRoot.getElementById("toast").classList.remove("show");
+    setTimeout(() => { if (!this._toastOn) { this._alertCam = null; this._cams(); } }, 600);
   }
 
   /* ----------------------------------------------------------------- modals */
@@ -713,26 +885,54 @@ class TvHomeCard extends HTMLElement {
     this._openModal();
   }
   _climateModal(d) { this._modal = { kind: "climate", entity: d.entity, name: d.name, prevFocus: this._cur }; this._renderModal(); this._openModal(); }
+  _adjustModal(d) { this._modal = { kind: "level", entity: d.entity, name: d.name, prevFocus: this._cur }; this._renderModal(); this._openModal(); }
+  _level(st) {
+    const a = st.attributes;
+    if (st.state !== "on") return 0;
+    return a.percentage != null ? a.percentage : a.brightness != null ? Math.max(1, Math.round((a.brightness / 255) * 100)) : 100;
+  }
   _renderModal() {
-    const m = this._modal; if (!m || m.kind !== "climate") return;
+    const m = this._modal; if (!m || m.kind === "confirm") return;
     const st = this._st(m.entity) || { state: "unavailable", attributes: {} }, a = st.attributes;
     const on = st.state !== "off" && st.state !== "unavailable";
     const curF = this._cur && this._cur.dataset.act;
-    this._html("mbox", `<h2>${esc(m.name)}</h2><p>${a.current_temperature != null ? `Room is ${a.current_temperature}°` : ""}${on ? " · " + cap(st.state) : " · Off"}</p>
-      <div class="big">${a.temperature != null ? a.temperature + "°" : "–"}</div>
-      <div class="bbar"><div class="btn" data-f data-act="tdown"><ha-icon icon="mdi:minus"></ha-icon>Cooler</div>
-      <div class="btn" data-f data-act="tup"><ha-icon icon="mdi:plus"></ha-icon>Warmer</div>
-      <div class="btn${on ? " on" : ""}" data-f data-act="tpow"><ha-icon icon="mdi:power"></ha-icon>${on ? "Turn off" : "Turn on"}</div></div>`);
+    const btn = (act, icon, text, cls) => `<div class="btn${cls || ""}" data-f data-act="${act}"><ha-icon icon="mdi:${icon}"></ha-icon>${text}</div>`;
+    const power = (act) => btn(act, "power", on ? "Turn off" : "Turn on", on ? " on" : "");
+    if (m.kind === "level") {
+      const fan = m.entity.startsWith("fan.");
+      this._html("mbox", `<h2>${esc(m.name)}</h2><p>${fan ? "Speed" : "Brightness"}</p><div class="big">${m.pending ?? this._level(st)}%</div>
+        <div class="bbar">${btn("ldown", "minus", fan ? "Slower" : "Dimmer")}${btn("lup", "plus", fan ? "Faster" : "Brighter")}${power("lpow")}</div>`);
+    } else {
+      const target = m.pending ?? a.temperature, range = target == null && a.target_temp_low != null;
+      const big = range ? `${a.target_temp_low}–${a.target_temp_high}°` : target != null ? target + "°" : "–";
+      this._html("mbox", `<h2>${esc(m.name)}</h2><p>${a.current_temperature != null ? `Room is ${esc(a.current_temperature)}° · ` : ""}${on ? esc(cap(st.state).replace(/_/g, " ")) : "Off"}</p>
+        <div class="big">${esc(big)}</div>
+        <div class="bbar">${target != null ? btn("tdown", "minus", "Cooler") + btn("tup", "plus", "Warmer") : ""}${power("tpow")}</div>`);
+    }
     if (curF) { const el = this.shadowRoot.querySelector(`#mbox [data-act="${curF}"]`); if (el) { this._cur = el; el.classList.add("f"); } }
+  }
+  /** Show the new value now, send it once the pressing stops, and trust HA's own value again a little later. */
+  _nudge(value, send) {
+    const m = this._modal;
+    m.pending = value; this._renderModal();
+    clearTimeout(m.t);
+    m.t = setTimeout(() => {
+      send();
+      m.t = setTimeout(() => { m.pending = null; if (this._modal === m) this._renderModal(); }, 4000);
+    }, 700);
   }
   _nudgeTemp(dir) {
     const m = this._modal, st = this._st(m.entity); if (!st) return;
     const a = st.attributes, step = a.target_temp_step || 0.5;
-    let t = (m.pending ?? a.temperature ?? 20) + dir * step;
-    t = Math.max(a.min_temp ?? 5, Math.min(a.max_temp ?? 35, Math.round(t * 10) / 10));
-    m.pending = t;
-    const big = this.shadowRoot.querySelector("#mbox .big"); if (big) big.textContent = t + "°";
-    clearTimeout(m.t); m.t = setTimeout(() => { this._call("climate", "set_temperature", { entity_id: m.entity, temperature: t }); m.pending = null; }, 700);
+    const t = Math.max(a.min_temp ?? 5, Math.min(a.max_temp ?? 35, Math.round(((m.pending ?? a.temperature ?? 20) + dir * step) * 100) / 100));
+    this._nudge(t, () => this._call("climate", "set_temperature", { entity_id: m.entity, temperature: t }));
+  }
+  _nudgeLevel(dir) {
+    const m = this._modal, st = this._st(m.entity); if (!st) return;
+    const step = Math.max(10, st.attributes.percentage_step || 0), now = m.pending ?? this._level(st);
+    const v = Math.max(m.entity.startsWith("fan.") ? 0 : 1, Math.min(100, Math.round(now === 1 && dir > 0 ? step : now + dir * step)));
+    this._nudge(v, () => (m.entity.startsWith("fan.") ? this._call("fan", "set_percentage", { entity_id: m.entity, percentage: v })
+      : this._call("light", "turn_on", { entity_id: m.entity, brightness_pct: v })));
   }
   _openModal() {
     this.shadowRoot.getElementById("modal").classList.add("show");
