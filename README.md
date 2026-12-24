@@ -4,7 +4,7 @@ A Home Assistant dashboard card made for the TV: big text, a clear focus ring, a
 control with a TV remote (arrows, OK, Back). It also works with a mouse or touch screen.
 
 - Left rail: clock, greeting, weather, "lights on" chip, and Cameras / Rooms / Lights buttons.
-- **Cameras**: up to 3 live cameras plus a weather card with a 5-day forecast. A red ring and a
+- **Cameras**: 3 live cameras (more in full screen) plus a weather card with a 5-day forecast. A red ring and a
   "Person" badge appear while a person sensor is on. OK opens a camera full screen, Left/Right
   switches camera, Down shows its buttons (porch light, garage door…).
 - **Rooms**: one row per room with lights, fans, covers, climate, media players and sensors.
@@ -54,6 +54,7 @@ there; in Home Assistant they are real MDI icons.
 |---|---|
 | Arrows | Move the focus |
 | OK / Enter | Press the focused item; on a camera: full screen |
+| Hold OK | On a light that dims or a fan with speeds: brightness or speed |
 | Left / Right (full screen) | Previous / next camera |
 | Down (full screen) | The camera's buttons |
 | Back / Escape / Backspace | Close full screen, a dialog or the pop-up; otherwise back to Cameras |
@@ -66,7 +67,8 @@ there; in Home Assistant they are real MDI icons.
 | `weather` | `weather.forecast_home` | Weather entity (needs `weather.get_forecasts`, HA 2023.9+) |
 | `idle_back_seconds` | `120` | Back to Cameras after this long without a key |
 | `alert_seconds` | `30` | How long the person pop-up stays |
-| `cameras` | `[]` | Up to 3, see below |
+| `alert_quiet_seconds` | `60` | The person sensor must be off this long before it pops up again |
+| `cameras` | `[]` | See below. The first 3 are on the page; reach the others with Left/Right in full screen |
 | `rooms` | `[]` | See below |
 | `lights` | from rooms | Your own list for the Lights page (same fields as a device) |
 | `lights_exclude` | `[]` | Light entity IDs to leave out of Lights, the count and "All off" |
@@ -80,9 +82,10 @@ Camera:
 | Field | |
 |---|---|
 | `entity` | `camera.*` |
-| `name` | Label |
+| `name` | Label (left out: the name from Home Assistant) |
 | `person` | Optional `binary_sensor` that is `on` while a person is seen |
 | `alert` | `true` = pop this camera up when `person` turns on |
+| `doorbell` | Optional `event.*` of the doorbell button: a press always pops this camera up |
 | `actions` | Buttons in full screen: list of devices |
 
 Room: `name`, `icon` (mdi), `color` (`red`, `amber`, `teal`, `green`, `orange`, `pink`, `brown`,
@@ -90,7 +93,8 @@ Room: `name`, `icon` (mdi), `color` (`red`, `amber`, `teal`, `green`, `orange`, 
 
 Device: `entity`, `name`, optional `icon`, optional `confirm` (question asked before toggling).
 OK toggles lights, fans, switches, input_booleans and media players; covers always ask first;
-climate opens a temperature dialog; scripts and scenes run; sensors open HA's info dialog.
+climate opens a temperature dialog; scripts, scenes and buttons run; anything else opens HA's info dialog.
+A question that nobody answers closes by itself after `idle_back_seconds`.
 
 ### Optional chips
 
@@ -116,8 +120,13 @@ screen the app stays quiet, and this card's `alert: true` pop-up takes over.
 
 - Only HA's own frontend APIs are used; nothing is sent anywhere else.
 - Camera views use HA's `camera_proxy_stream` (MJPEG), so every live camera is a stream while the
-  Cameras page is open.
+  Cameras page is open. The streams stop on the other pages and while the page is hidden.
 - Tested on Android TV (WebView), Chrome and Safari, from 960×540 up to 1920×1080.
+
+## Tests
+
+`npm install --no-save playwright && npx playwright install chromium && node --test` runs the card in a real browser
+with the demo's fake data.
 
 ## License
 
