@@ -133,11 +133,16 @@ test("streams only run while they can be seen", async () => {
 });
 
 test("a broken picture says so and is tried again", async () => {
+  let asked = 0;
+  page.on("request", (r) => { if (r.url().endsWith("/broken.jpg")) asked++; });
   await js(() => change("camera.driveway", "idle", { entity_picture: "/broken.jpg" }));
   await page.waitForFunction(() => card.shadowRoot.querySelector("#cam1 .off").textContent === "No picture");
   assert.equal(await src("#cam1 img"), false);
+  const before = asked;
+  const again = page.waitForRequest((r) => r.url().endsWith("/broken.jpg"), { timeout: 5000 });
   await page.clock.runFor(5200);
-  assert.equal(await js(() => card._srcs.cam1), "/broken.jpg");
+  await again;
+  assert.ok(asked > before);
   done();
 });
 
